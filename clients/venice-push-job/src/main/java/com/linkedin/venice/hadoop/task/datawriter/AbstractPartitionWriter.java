@@ -69,7 +69,9 @@ import com.linkedin.venice.throttle.TokenBucket;
 import com.linkedin.venice.throttle.VeniceRateLimiter;
 import com.linkedin.venice.utils.ByteUtils;
 import com.linkedin.venice.utils.DictionaryUtils;
+import com.linkedin.venice.utils.ExceptionUtils;
 import com.linkedin.venice.utils.PartitionUtils;
+import com.linkedin.venice.utils.RedundantExceptionFilter;
 import com.linkedin.venice.utils.ReflectUtils;
 import com.linkedin.venice.utils.SystemTime;
 import com.linkedin.venice.utils.Time;
@@ -531,6 +533,23 @@ public abstract class AbstractPartitionWriter extends AbstractDataWriterTask imp
   private void maybeThrottleIncrementalPush(DataWriterTaskTracker dataWriterTaskTracker) {
     if (recordsThrottler == null) {
       return;
+    }
+
+    if (writerHook != null) {
+      try {
+        if (!writerHook.shouldApplyIncrementalPushThrottling()) {
+          return;
+        }
+      } catch (RuntimeException e) {
+        if (Thread.currentThread().isInterrupted()
+            || ExceptionUtils.recursiveClassEquals(e, InterruptedException.class)) {
+          throw e;
+        }
+        if (!RedundantExceptionFilter.getRedundantExceptionFilter()
+            .isRedundantException("incremental-push-writer-hook-throttling-decision")) {
+          LOGGER.warn("Writer hook throttling decision failed; retaining static incremental push throttling", e);
+        }
+      }
     }
 
     long startNanos = System.nanoTime();

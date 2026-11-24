@@ -1,21 +1,37 @@
 package com.linkedin.venice.hadoop.task.datawriter;
 
+import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertNotNull;
 import static org.testng.Assert.assertNull;
+import static org.testng.Assert.assertSame;
+import static org.testng.Assert.expectThrows;
 
 import com.linkedin.venice.exceptions.VeniceException;
+import com.linkedin.venice.hadoop.engine.EngineTaskConfigProvider;
+import com.linkedin.venice.pubsub.api.PubSubProduceResult;
+import com.linkedin.venice.pubsub.api.PubSubProducerAdapter;
 import com.linkedin.venice.pubsub.api.PubSubProducerCallback;
+import com.linkedin.venice.throttle.TokenBucket;
 import com.linkedin.venice.utils.VeniceProperties;
+import com.linkedin.venice.vpj.VenicePushJobConstants;
 import com.linkedin.venice.writer.AbstractVeniceWriter;
 import com.linkedin.venice.writer.VeniceWriter;
+import com.linkedin.venice.writer.VeniceWriterFactory;
+import com.linkedin.venice.writer.VeniceWriterHook;
+import com.linkedin.venice.writer.VeniceWriterOptions;
 import java.lang.reflect.Field;
 import java.nio.ByteBuffer;
 import java.util.Collections;
 import java.util.Iterator;
 import java.util.Properties;
+import java.util.concurrent.CompletableFuture;
+import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
 
@@ -211,6 +227,156 @@ public class AbstractPartitionWriterTest {
     writer.close();
 
     verify(veniceWriter).close(false);
+  }
+
+  @DataProvider
+  public Object[][] staticThrottlingHooks() {
+    return new Object[][] { { null }, { DefaultThrottlingHook.class } };
+  }
+
+  @Test(dataProvider = "staticThrottlingHooks")
+  public void testStaticThrottlingPreservedByDefault(Class<? extends VeniceWriterHook> hookClass) throws Exception {
+    try (ConfiguredPartitionWriter writer = new ConfiguredPartitionWriter(hookClass, true)) {
+      TokenBucket limiter = (TokenBucket) writer.getRecordsThrottler();
+      long initialTokens = limiter.getStaleTokenCount();
+
+      writer.invokeThrottleForTesting(mock(DataWriterTaskTracker.class));
+
+      assertEquals(limiter.getStaleTokenCount(), initialTokens - 1);
+    }
+  }
+
+  @Test(timeOut = 10000)
+  public void testStaticThrottlingTransitionsPreserveProductionHook() throws Exception {
+    try (ConfiguredPartitionWriter writer = new ConfiguredPartitionWriter(ControlledThrottlingHook.class, true)) {
+      ControlledThrottlingHook hook = (ControlledThrottlingHook) writer.hook;
+      when(hook.decision.shouldApplyIncrementalPushThrottling()).thenReturn(true, false, true);
+      TokenBucket limiter = (TokenBucket) writer.getRecordsThrottler();
+      long initialTokens = limiter.getStaleTokenCount();
+      DataWriterTaskTracker tracker = mock(DataWriterTaskTracker.class);
+      int[] expectedPermits = { 1, 1, 2 };
+      for (int i = 0; i < expectedPermits.length; i++) {
+        writer.processValuesForKey(
+            DUMMY_DATA,
+            Collections.singletonList(new AbstractPartitionWriter.VeniceRecordWithMetadata(DUMMY_DATA, null))
+                .iterator(),
+            tracker);
+        assertEquals(limiter.getStaleTokenCount(), initialTokens - expectedPermits[i]);
+        verify(hook.production, times(i + 1))
+            .onBeforeProduce(VeniceWriterHook.OperationType.PUT, DUMMY_DATA.length, DUMMY_DATA.length);
+        assertSame(writer.getRecordsThrottler(), limiter);
+      }
+      verify(hook.decision, times(3)).shouldApplyIncrementalPushThrottling();
+      verify(tracker, times(3)).trackRecordSentToPubSub();
+    }
+  }
+
+  @Test
+  public void testHookDecisionFailureRetainsStaticThrottling() throws Exception {
+    try (ConfiguredPartitionWriter writer = new ConfiguredPartitionWriter(ControlledThrottlingHook.class, true)) {
+      ControlledThrottlingHook hook = (ControlledThrottlingHook) writer.hook;
+      when(hook.decision.shouldApplyIncrementalPushThrottling())
+          .thenThrow(new IllegalStateException("Decision unavailable"));
+      TokenBucket limiter = (TokenBucket) writer.getRecordsThrottler();
+      long initialTokens = limiter.getStaleTokenCount();
+
+      writer.invokeThrottleForTesting(mock(DataWriterTaskTracker.class));
+
+      assertEquals(limiter.getStaleTokenCount(), initialTokens - 1);
+    }
+  }
+
+  @Test
+  public void testInterruptedHookDecisionPropagates() throws Exception {
+    try (ConfiguredPartitionWriter writer = new ConfiguredPartitionWriter(ControlledThrottlingHook.class, true)) {
+      ControlledThrottlingHook hook = (ControlledThrottlingHook) writer.hook;
+      RuntimeException failure = new VeniceException("Decision interrupted", new InterruptedException());
+      when(hook.decision.shouldApplyIncrementalPushThrottling()).thenThrow(failure);
+      TokenBucket limiter = (TokenBucket) writer.getRecordsThrottler();
+      long initialTokens = limiter.getStaleTokenCount();
+
+      assertSame(
+          expectThrows(VeniceException.class, () -> writer.invokeThrottleForTesting(mock(DataWriterTaskTracker.class))),
+          failure);
+      assertEquals(limiter.getStaleTokenCount(), initialTokens);
+    }
+  }
+
+  @Test
+  public void testHookDecisionNotConsultedWithoutStaticLimiter() throws Exception {
+    try (ConfiguredPartitionWriter writer = new ConfiguredPartitionWriter(ControlledThrottlingHook.class, false)) {
+      ControlledThrottlingHook hook = (ControlledThrottlingHook) writer.hook;
+
+      writer.invokeThrottleForTesting(mock(DataWriterTaskTracker.class));
+
+      assertNull(writer.getRecordsThrottler());
+      verify(hook.decision, never()).shouldApplyIncrementalPushThrottling();
+    }
+  }
+
+  private static class ConfiguredPartitionWriter extends AbstractPartitionWriter {
+    private VeniceWriterHook hook;
+
+    ConfiguredPartitionWriter(Class<? extends VeniceWriterHook> hookClass, boolean enableLimiter) {
+      Properties properties = new Properties();
+      properties.setProperty(VenicePushJobConstants.TOPIC_PROP, "testStore_rt");
+      properties.setProperty(VenicePushJobConstants.PARTITION_COUNT, "1");
+      properties.setProperty(VenicePushJobConstants.VALUE_SCHEMA_ID_PROP, "1");
+      properties.setProperty(VenicePushJobConstants.INCREMENTAL_PUSH, "true");
+      properties.setProperty(
+          VenicePushJobConstants.INCREMENTAL_PUSH_WRITE_QUOTA_RECORDS_PER_SECOND_PER_PARTITION,
+          enableLimiter ? "10" : "0");
+      properties
+          .setProperty(VenicePushJobConstants.INCREMENTAL_PUSH_RATE_LIMITER_TYPE, "TOKEN_BUCKET_INCREMENTAL_REFILL");
+      if (hookClass != null) {
+        properties.setProperty(VenicePushJobConstants.PUSH_JOB_WRITER_HOOK_CLASS, hookClass.getName());
+      }
+      EngineTaskConfigProvider provider = mock(EngineTaskConfigProvider.class);
+      when(provider.getJobProps()).thenReturn(properties);
+      configure(provider);
+      PubSubProducerAdapter producer = mock(PubSubProducerAdapter.class);
+      PubSubProduceResult result = mock(PubSubProduceResult.class);
+      when(producer.sendMessage(any(), any(), any(), any(), any(), any())).thenAnswer(invocation -> {
+        PubSubProducerCallback callback = invocation.getArgument(5);
+        if (callback != null) {
+          callback.onCompletion(result, null);
+        }
+        return CompletableFuture.completedFuture(result);
+      });
+      VeniceWriterFactory factory = mock(VeniceWriterFactory.class);
+      when(factory.createVeniceWriter(any())).thenAnswer(invocation -> {
+        VeniceWriterOptions options = invocation.getArgument(0);
+        hook = options.getWriterHook();
+        return new VeniceWriter<>(options, VeniceProperties.empty(), producer);
+      });
+      setVeniceWriterFactory(factory);
+      setVeniceWriter(createBasicVeniceWriter());
+    }
+  }
+
+  public static class DefaultThrottlingHook implements VeniceWriterHook {
+    final VeniceWriterHook production = mock(VeniceWriterHook.class);
+
+    public DefaultThrottlingHook(String storeName, VeniceProperties properties) {
+    }
+
+    @Override
+    public void onBeforeProduce(OperationType operationType, int keySizeBytes, int valueSizeBytes) {
+      production.onBeforeProduce(operationType, keySizeBytes, valueSizeBytes);
+    }
+  }
+
+  public static class ControlledThrottlingHook extends DefaultThrottlingHook {
+    final VeniceWriterHook decision = mock(VeniceWriterHook.class);
+
+    public ControlledThrottlingHook(String storeName, VeniceProperties properties) {
+      super(storeName, properties);
+    }
+
+    @Override
+    public boolean shouldApplyIncrementalPushThrottling() {
+      return decision.shouldApplyIncrementalPushThrottling();
+    }
   }
 
   private TestablePartitionWriter createConfiguredWriter(int globalValueSchemaId, int globalRmdSchemaId)
